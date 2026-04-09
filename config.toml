@@ -1,0 +1,119 @@
+# ============================================================
+#  Tandem Deduplication Explorer — Configuration
+# ============================================================
+#
+#  Copy this file, edit the values, then run:
+#      python run.py                    # uses ./config.toml
+#      python run.py my_config.toml     # uses custom path
+#
+#  The database is automatically loaded on start and saved on
+#  exit, so you can stop and resume at any time.
+# ============================================================
+
+[general]
+# SQLite database file.  Created if it doesn't exist.
+# All exploration data is persisted here between runs.
+db = "dedup.db"
+
+# Number of worker threads (0 = auto-detect CPU count).
+threads = 0
+
+# Save database on exit?  (true / false)
+save_on_exit = true
+
+# Auto-save every N seconds during long runs (0 = disabled).
+autosave_interval = 120
+
+
+# ============================================================
+#  Phase 1: Exact computation via LayeredStrategy
+# ============================================================
+#  This is the primary exploration phase.  It computes f(s) for
+#  EVERY binary word of length 1 through max_n.
+#
+#  Complexity: O(sum_{n=1}^{max_n} 2^n * n^2)
+#  Memory:     ~2^max_n bytes per length (flat array)
+#
+#  Guideline:
+#    max_n = 16  →  ~1 sec
+#    max_n = 18  →  ~10 sec
+#    max_n = 20  →  ~2 min
+#    max_n = 22  →  ~30 min
+#    max_n = 24  →  ~hours (depends on threads)
+
+[layered]
+enabled = true
+max_n = 18
+
+
+# ============================================================
+#  Phase 2: Sampling for large n
+# ============================================================
+#  For lengths beyond what exhaustive search can handle,
+#  randomly sample words and compute f(s) via BFS.
+#  Gives a lower bound on f(n) and an estimate of f(n)/n.
+
+[sampling]
+enabled = true
+# Lengths to sample.  Empty list [] = skip.
+lengths = [20, 22, 24, 26, 28, 30]
+# Words sampled per length.
+sample_size = 2000
+# RNG seed (null = random).  Set for reproducibility.
+seed = 42
+
+
+# ============================================================
+#  Phase 3: Root expansion (duplication direction)
+# ============================================================
+#  BFS from roots applying tandem duplications.  Builds the
+#  graph in the forward direction.  Useful for discovering
+#  which words exist at each distance layer.
+
+[root_expansion]
+enabled = false
+max_length = 18
+# Maximum distance from root to explore (null = unlimited).
+max_distance = 10
+
+
+# ============================================================
+#  Phase 4: Upper bound computation via f(n,m)
+# ============================================================
+#  Compute f(n,m) for specific (n,m) pairs.
+#  c_2 <= f(n,m) / (n - m)   (Claim 9, Alon et al.)
+
+[upper_bounds]
+enabled = true
+# Each pair is [n, m].  n must be <= layered.max_n for exact data.
+pairs = [
+    [8, 4],
+    [10, 5],
+    [12, 6],
+    [14, 7],
+    [16, 8],
+]
+
+
+# ============================================================
+#  Phase 5: Constant estimation
+# ============================================================
+#  Combine all data to estimate c_2.
+
+[constant]
+enabled = true
+
+
+# ============================================================
+#  Output
+# ============================================================
+
+[output]
+# Print the f(n) table at the end?
+print_f_table = true
+# Print distance histograms?
+print_histograms = false
+# Print upper/lower bounds summary?
+print_bounds = true
+# Export results to JSON file (empty string = skip).
+json_file = ""
