@@ -258,9 +258,10 @@ def cmd_f_n_m(args):
         print(f"Run first:  python main.py layered {n}")
         return
 
-    print(f"Computing f({n}, {m}) from stored data  (lengths {m+1}..{n})...")
+    threads = getattr(args, "threads", 1) or 1
+    print(f"Computing f({n}, {m}) from stored data  (lengths {m+1}..{n}, {threads} threads)...")
     t0 = time.time()
-    f_n_m = analysis.compute_f_n_m(n, m)
+    f_n_m = analysis.compute_f_n_m(n, m, num_threads=threads)
     elapsed = time.time() - t0
 
     bound = f_n_m / (n - m)
@@ -386,8 +387,12 @@ def cmd_layered(args):
                   f"{rate:>12,.0f} words/s)")
 
     if args.save:
-        store.save()
-        print(f"Saved to {args.db}")
+        try:
+            store.save()
+            print(f"Saved to {args.db}")
+        except Exception as exc:
+            print(f"\n  WARNING: final save to {args.db} failed: {exc}")
+            print(f"  The computed results above are still valid.")
 
     _save_json(args, {"command": "layered", **result})
 

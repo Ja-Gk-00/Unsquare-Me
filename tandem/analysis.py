@@ -46,6 +46,85 @@ from tandem.storage import DeduplicationStorage
 from tandem.strategy import LayeredStrategy, Strategy
 
 
+# ====================================================================== #
+# Module-level worker for f(n,m) multiprocessing                          #
+# ====================================================================== #
+# Must be top-level (not a method) so ProcessPoolExecutor can pickle it.
+
+def _f_n_m_range_shm(
+    shm_names: dict, ln: int, m: int, start: int, end: int,
+) -> None:
+    """
+    Process words val in [start, end) of length ln for the f(n,m)
+    computation.  Reads child arrays and writes the target array via
+    shared-memory buffers (looked up by name in *shm_names*).
+    """
+    from multiprocessing import shared_memory
+
+    UNEXP = 255
+
+    # Attach to the shared-memory blocks we need.
+    target_shm = shared_memory.SharedMemory(name=shm_names[ln], create=False)
+    target_buf = target_shm.buf
+
+    # Pre-attach child blocks for all periods we'll access.
+    child_shms = {}
+    child_bufs = {}
+    for p in range(1, ln // 2 + 1):
+        child_n = ln - p
+        if child_n > m and child_n not in child_bufs:
+            shm = shared_memory.SharedMemory(
+                name=shm_names[child_n], create=False,
+            )
+            child_shms[child_n] = shm
+            child_bufs[child_n] = shm.buf
+
+    p_masks = [(1 << p) - 1 for p in range(ln // 2 + 1)]
+
+    try:
+        for val in range(start, end):
+            min_child = UNEXP
+            has_repeat = False
+
+            for p in range(1, ln // 2 + 1):
+                mask = p_masks[p]
+                child_n = ln - p
+
+                for i in range(ln - 2 * p + 1):
+                    left = (val >> (ln - i - p)) & mask
+                    right = (val >> (ln - i - 2 * p)) & mask
+                    if left != right:
+                        continue
+
+                    has_repeat = True
+
+                    if child_n <= m:
+                        min_child = 0
+                        break
+
+                    top = val >> (ln - i - p)
+                    bot_len = ln - i - 2 * p
+                    bot = val & ((1 << bot_len) - 1)
+                    child_val = (top << bot_len) | bot
+
+                    cd = child_bufs[child_n][child_val]
+                    if cd < min_child:
+                        min_child = cd
+                        if min_child == 0:
+                            break
+                if min_child == 0:
+                    break
+
+            if not has_repeat:
+                target_buf[val] = UNEXP
+            else:
+                target_buf[val] = min_child + 1
+    finally:
+        target_shm.close()
+        for shm in child_shms.values():
+            shm.close()
+
+
 class Analysis:
     """
     Duplication constant analysis and theorem verification.
@@ -83,7 +162,7 @@ class Analysis:
     # Upper bound via f(n, m)  —  Claim 9                                  #
     # ------------------------------------------------------------------ #
 
-    def compute_f_n_m(self, n: int, m: int) -> int:
+    def compute_f_n_m(self, n: int, m: int, num_threads: int = 1) -> int:
         """
         Compute f(n, m): the minimum t such that every binary word of
         length n can be reduced to length <= m in at most t steps.
@@ -93,6 +172,11 @@ class Analysis:
 
         Uses fast flat-array DP — same inline bit-scan as the layered
         hot path.  No BinaryWord objects, no BFS.
+
+        Args:
+            num_threads: number of worker threads for the inner loop
+                         within each length.  >1 splits the 2^ln word
+                         space into chunks processed in parallel.
 
         Raises ValueError if the required data is not in the store.
         """
@@ -106,7 +190,7 @@ class Analysis:
                     f"Run LayeredStrategy up to n={n} first."
                 )
 
-        return self._compute_f_n_m_flat(n, m)
+        return self._compute_f_n_m_flat(n, m, num_threads)
 
     def upper_bound_via_f_n_m(
         self, n: int, m: int,
@@ -392,7 +476,9 @@ class Analysis:
 
         return self._compute_f_n_m_flat(n, m)
 
-    def _compute_f_n_m_flat(self, n: int, m: int) -> int:
+    def _compute_f_n_m_flat(
+        self, n: int, m: int, num_threads: int = 1,
+    ) -> int:
         """
         Fast f(n,m) computation on flat bytearrays.
 
@@ -402,73 +488,80 @@ class Analysis:
         Bottom-up: for each length ln, scan all tandem repeats inline,
         if a child has length <= m then cost = 1, otherwise look up
         fm[child_n][child_val] + 1.
+
+        When num_threads > 1, the 2^ln words within each length are
+        split into chunks processed in parallel via multiprocessing
+        (bypasses the GIL for true CPU parallelism).  Shared-memory
+        buffers let all workers read child arrays and write to the
+        target array without serialisation overhead.
         """
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        from multiprocessing import shared_memory
+
         UNEXP = 255
 
-        # Temporary flat arrays for the f_m distance
-        fm: dict[int, bytearray] = {}
-        for ln in range(m + 1, n + 1):
-            fm[ln] = bytearray(b'\xff') * (1 << ln)
+        # Shared-memory blocks for each length.  Workers access them
+        # by name — no pickling of bytearrays needed.
+        shm_blocks: dict[int, shared_memory.SharedMemory] = {}
+        shm_names: dict[int, str] = {}
+        try:
+            for ln in range(m + 1, n + 1):
+                size = 1 << ln
+                shm = shared_memory.SharedMemory(create=True, size=size)
+                # Initialise to UNEXPLORED (0xff)
+                shm.buf[:size] = b'\xff' * size
+                shm_blocks[ln] = shm
+                shm_names[ln] = shm.name
 
-        for ln in tqdm(
-            range(m + 1, n + 1),
-            desc=f"f({n},{m})",
-            unit="n",
-            dynamic_ncols=True,
-        ):
-            target_arr = fm[ln]
-            p_masks = [(1 << p) - 1 for p in range(ln // 2 + 1)]
+            # We create the pool once outside the length loop so we
+            # don't pay fork overhead per-length.
+            pool = None
+            if num_threads > 1:
+                pool = ProcessPoolExecutor(max_workers=num_threads)
 
-            for val in range(1 << ln):
-                min_child = UNEXP
-                has_repeat = False
+            try:
+                for ln in tqdm(
+                    range(m + 1, n + 1),
+                    desc=f"f({n},{m})",
+                    unit="n",
+                    dynamic_ncols=True,
+                ):
+                    total = 1 << ln
 
-                for p in range(1, ln // 2 + 1):
-                    mask = p_masks[p]
-                    child_n = ln - p
+                    if pool is None or total < 512:
+                        _f_n_m_range_shm(shm_names, ln, m, 0, total)
+                    else:
+                        chunk_size = max(256, total // (num_threads * 4))
+                        chunks = [
+                            (start, min(start + chunk_size, total))
+                            for start in range(0, total, chunk_size)
+                        ]
+                        futures = [
+                            pool.submit(
+                                _f_n_m_range_shm, shm_names, ln, m, s, e,
+                            )
+                            for s, e in chunks
+                        ]
+                        for fut in as_completed(futures):
+                            fut.result()
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=False)
 
-                    for i in range(ln - 2 * p + 1):
-                        left = (val >> (ln - i - p)) & mask
-                        right = (val >> (ln - i - 2 * p)) & mask
-                        if left != right:
-                            continue
+            # Read result from shared memory
+            shm_n = shm_blocks[n]
+            worst = 0
+            buf = shm_n.buf
+            for val in range(1 << n):
+                d = buf[val]
+                if d != UNEXP and d > worst:
+                    worst = d
+            return worst
 
-                        has_repeat = True
-
-                        # Child of length child_n = ln - p
-                        if child_n <= m:
-                            # Already short enough — cost is 1
-                            min_child = 0
-                            break
-
-                        # Look up in our temporary fm arrays
-                        top = val >> (ln - i - p)
-                        bot_len = ln - i - 2 * p
-                        bot = val & ((1 << bot_len) - 1)
-                        child_val = (top << bot_len) | bot
-
-                        cd = fm[child_n][child_val]
-                        if cd < min_child:
-                            min_child = cd
-                            if min_child == 0:
-                                break
-                    if min_child == 0:
-                        break
-
-                if not has_repeat:
-                    # Square-free word of length > m — cannot reduce
-                    target_arr[val] = UNEXP
-                else:
-                    target_arr[val] = min_child + 1
-
-        # f(n, m) = max over all words of length n
-        arr = fm[n]
-        worst = 0
-        for val in range(1 << n):
-            d = arr[val]
-            if d != UNEXP and d > worst:
-                worst = d
-        return worst
+        finally:
+            for shm in shm_blocks.values():
+                shm.close()
+                shm.unlink()
 
     def constant_quick(self, max_n: int = 16, num_threads: int = 1) -> float:
         """

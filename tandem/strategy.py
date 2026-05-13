@@ -57,7 +57,14 @@ from typing import Callable, Dict, List, Optional, Tuple
 from tqdm import tqdm
 
 from tandem.binary import BinaryWord, BINARY_ROOT_SET
-from tandem.storage import DeduplicationStorage, RepeatLayer, UNEXPLORED
+from tandem.storage import (
+    DeduplicationStorage,
+    DiskRepeatLayer,
+    DiskRepeatLayerBuilder,
+    RepeatLayer,
+    UNEXPLORED,
+    _use_disk_layer,
+)
 
 
 # ====================================================================== #
@@ -181,6 +188,32 @@ class LayeredStrategy(Strategy):
         timing: Dict[int, float] = {}  # per-length wall-clock seconds
         total_words = 0
 
+        # Figure out which layers actually need computing.  If there are
+        # no non-fully-explored lengths in [min_n, max_n] then the run is
+        # a pure replay of cached results — no repeat layer needs to be
+        # loaded/rebuilt at all.  Otherwise we need `_prev_repeats` to
+        # point at layer (first_compute - 1) when the first compute
+        # iteration begins, and only that one frontier layer has to be
+        # backfilled (everything before it is never accessed).
+        first_compute: Optional[int] = None
+        for n in range(min_n, max_n + 1):
+            if not self.store.is_fully_explored(n):
+                first_compute = n
+                break
+
+        frontier_n: Optional[int] = None
+        if (
+            self.save_squares
+            and first_compute is not None
+            and first_compute > 1
+        ):
+            frontier_n = first_compute - 1
+            # Make sure _prev_repeats points at the frontier before the
+            # first compute iteration starts.  Does incremental backfill
+            # from the nearest cached layer to avoid an O(n^2) full scan
+            # when possible.
+            self._ensure_repeats_at(frontier_n, progress_callback)
+
         pbar = tqdm(
             range(min_n, max_n + 1),
             desc="Layered",
@@ -189,21 +222,9 @@ class LayeredStrategy(Strategy):
         )
         for n in pbar:
             if self.store.is_fully_explored(n):
-                if self.save_squares and n < max_n:
-                    # We still need the repeat layer for length n so the
-                    # next layer can inherit incrementally.  Try to load
-                    # from DB first; only recompute as a last resort.
-                    t_n = time.time()
-                    was_in_db = self.store.has_repeat_layer(n)
-                    self._load_or_rebuild_repeats(n)
-                    elapsed_n = time.time() - t_n
-                    status = "loaded-sq" if was_in_db else "rebuild-sq"
-                    pbar.set_postfix(n=n, status=status, f_n=self.store.f(n),
-                                     time=f"{elapsed_n:.2f}s")
-                    # Persist any freshly rebuilt repeat data immediately
-                    self.store.save_repeat_layer(n)
-                else:
-                    pbar.set_postfix(n=n, status="cached", f_n=self.store.f(n))
+                # Pure replay — no rebuild, no scan.  The frontier layer
+                # (if any) was already prepared above.
+                pbar.set_postfix(n=n, status="cached", f_n=self.store.f(n))
                 f_table[n] = self.store.f(n)
                 histograms[n] = self.store.distance_histogram(n)
                 timing[n] = 0.0
@@ -217,13 +238,25 @@ class LayeredStrategy(Strategy):
                 elapsed_n = time.time() - t_n
 
                 self.store.mark_fully_explored(n)
-                # Persist everything for this layer in a single transaction:
-                # flat distances + (if save_squares) the repeat layer + meta.
-                # This is the "batch per n" write the user asked for.
-                self.store.save_layer(n)
                 f_table[n] = f_n
                 histograms[n] = self.store.distance_histogram(n)
                 timing[n] = round(elapsed_n, 4)
+
+                # Persist everything for this layer in a single transaction:
+                # flat distances + (if save_squares) the repeat layer + meta.
+                # Wrapped in try/except so a disk error doesn't throw away
+                # hours of computation — the results stay in memory and get
+                # printed even if the DB write fails.
+                try:
+                    self.store.save_layer(n)
+                except Exception as exc:
+                    import sys
+                    print(
+                        f"\n  WARNING: failed to save layer n={n} to DB: "
+                        f"{exc}\n  Results are still in memory — "
+                        f"will try to continue.",
+                        file=sys.stderr,
+                    )
 
                 pbar.set_postfix(n=n, f_n=f_n, time=f"{elapsed_n:.2f}s")
 
@@ -236,13 +269,19 @@ class LayeredStrategy(Strategy):
                 cur_n = self._prev_repeats.n
                 for old in list(self.store._repeats.keys()):
                     if old != cur_n:
-                        self.store.save_repeat_layer(old)
+                        try:
+                            self.store.save_repeat_layer(old)
+                        except Exception:
+                            pass
                         self.store.drop_repeat_layer(old)
 
         if self.save_squares:
             # Flush and release the last in-memory repeat layer
             if self._prev_repeats is not None:
-                self.store.save_repeat_layer(self._prev_repeats.n)
+                try:
+                    self.store.save_repeat_layer(self._prev_repeats.n)
+                except Exception:
+                    pass
             for old in list(self.store._repeats.keys()):
                 self.store.drop_repeat_layer(old)
             self._prev_repeats = None
@@ -370,6 +409,73 @@ class LayeredStrategy(Strategy):
     # Incremental repeat detection (save_squares=True)                     #
     # ------------------------------------------------------------------ #
 
+    def _ensure_repeats_at(
+        self,
+        target_n: int,
+        progress_callback: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Guarantee self._prev_repeats holds the repeat layer for length
+        target_n, so the next compute iteration can inherit from it.
+
+        Strategy:
+          1. If target_n already has a cached repeat layer in the DB,
+             load it and we're done.
+          2. Otherwise, find the highest k < target_n that has a cached
+             layer.  Start from there and incrementally rebuild layers
+             k+1, k+2, ..., target_n, dropping each intermediate layer
+             as soon as the next one is built.
+          3. If no k exists (nothing cached at all), start from a
+             from-scratch rebuild of layer 1.
+
+        Only the frontier layer is kept in memory at the end — all
+        intermediate layers are flushed to DB and released, so peak
+        memory is ~2 layers (prev + cur) at any time during the walk.
+        """
+        if target_n < 1:
+            return
+
+        # Fast path: already cached.
+        cached = self.store.get_repeat_layer(target_n)
+        if cached is not None:
+            self._prev_repeats = cached
+            return
+
+        # Walk backwards to find the nearest cached predecessor.
+        start_n = 0
+        for k in range(target_n - 1, 0, -1):
+            if self.store.has_repeat_layer(k):
+                start_n = k
+                break
+
+        if start_n >= 1:
+            self._prev_repeats = self.store.get_repeat_layer(start_n)
+            if progress_callback:
+                progress_callback(
+                    f"backfill: starting from cached layer n={start_n}"
+                )
+        else:
+            # Nothing cached — rebuild layer 1 from scratch (trivial).
+            self._prev_repeats = None
+            self._load_or_rebuild_repeats(1)
+            self.store.save_repeat_layer(1)
+            start_n = 1
+            if progress_callback:
+                progress_callback("backfill: starting from scratch at n=1")
+
+        # Incrementally rebuild layers (start_n + 1) .. target_n.
+        for m in range(start_n + 1, target_n + 1):
+            if progress_callback:
+                progress_callback(f"backfill: rebuilding repeats for n={m}")
+            self._load_or_rebuild_repeats(m)
+            # Persist and drop everything that isn't the current frontier
+            # so peak memory stays near ~2 layers.
+            self.store.save_repeat_layer(m)
+            for old in list(self.store._repeats.keys()):
+                if old != m:
+                    self.store.save_repeat_layer(old)
+                    self.store.drop_repeat_layer(old)
+
     def _load_or_rebuild_repeats(self, n: int) -> None:
         """
         Ensure we have the RepeatLayer for length n available (needed so
@@ -388,12 +494,17 @@ class LayeredStrategy(Strategy):
         # Not in DB — recompute.  We try to use _prev_repeats (length n-1)
         # as a seed for incremental computation; if that's also missing we
         # do a full O(n^2) scan for this one layer.
+        #
+        # For large n the layer is written to temp files via
+        # DiskRepeatLayerBuilder so it never has to fit in RAM.
         total = 1 << n
         half_n = n // 2
         prev = self._prev_repeats
         has_prev = prev is not None and prev.n == n - 1
 
-        layer = RepeatLayer(n)
+        use_disk = _use_disk_layer(n)
+        target = DiskRepeatLayerBuilder(n) if use_disk else RepeatLayer(n)
+
         for val in range(total):
             buf = bytearray()
             if has_prev:
@@ -414,8 +525,9 @@ class LayeredStrategy(Strategy):
                         if left == right:
                             buf.append(i)
                             buf.append(p)
-            layer.append(val, bytes(buf))
+            target.append(val, bytes(buf))
 
+        layer = target.finish() if use_disk else target
         self.store.set_repeat_layer(n, layer)
         self._prev_repeats = layer
 
@@ -427,15 +539,18 @@ class LayeredStrategy(Strategy):
         positions (repeats ending at the last bit) need checking.
         Reduces per-word cost from O(n^2) to O(inherited_repeats + n).
 
-        Results for length n are accumulated into a compact RepeatLayer
-        (flat offsets + bytearray data), ~10x smaller than a Python list
-        of per-word bytes objects.  For multi-threaded execution, each
-        chunk builds its own local flat buffer; they are merged into the
-        final RepeatLayer after all threads finish.
+        For small n the per-chunk results are merged into an in-memory
+        RepeatLayer.  For large n (where the full layer exceeds RAM) the
+        chunks are streamed to disk via DiskRepeatLayerBuilder so peak
+        memory stays bounded.
         """
         total = 1 << n
-        prev_repeats = self._prev_repeats  # RepeatLayer | None
+        prev_repeats = self._prev_repeats
 
+        if _use_disk_layer(n):
+            return self._process_length_incremental_disk(n, total, prev_repeats)
+
+        # --- in-memory path (small / moderate n) ---
         chunk_results: List[Tuple[int, int, "array[int]", bytearray]] = []
 
         if self.num_threads <= 1 or total < 512:
@@ -464,10 +579,44 @@ class LayeredStrategy(Strategy):
                     f_n = max(f_n, local_max)
                     chunk_results.append((s, e, offs, data))
 
-        # Merge chunk buffers into a single compact layer for length n
         layer = RepeatLayer.from_chunks(n, chunk_results)
-        # Free the chunk buffers as soon as we're done merging
         chunk_results.clear()
+        self.store.set_repeat_layer(n, layer)
+        self._prev_repeats = layer
+        return f_n
+
+    def _process_length_incremental_disk(
+        self, n: int, total: int, prev_repeats,
+    ) -> int:
+        """
+        Disk-backed variant of _process_length_incremental for very large n.
+
+        Instead of collecting all per-thread chunks in memory and merging,
+        we process sequentially in moderate-sized chunks and stream each
+        one to a DiskRepeatLayerBuilder.  Peak memory ≈ one chunk of
+        repeat data (tens of MB) + the flat distance arrays.
+
+        Threading is skipped because the GIL prevents true CPU parallelism
+        for pure-Python arithmetic anyway.
+        """
+        builder = DiskRepeatLayerBuilder(n)
+        f_n = 0
+        # 1M words per chunk keeps per-chunk memory modest.
+        chunk_size = min(1 << 20, total)
+        try:
+            for start in range(0, total, chunk_size):
+                end = min(start + chunk_size, total)
+                local_max, _, _, local_offsets, local_data = \
+                    self._process_range_incremental(n, start, end, prev_repeats)
+                f_n = max(f_n, local_max)
+                builder.write_chunk(start, end, local_offsets, local_data)
+                del local_offsets, local_data
+
+            layer = builder.finish()
+        except Exception:
+            builder.abort()
+            raise
+
         self.store.set_repeat_layer(n, layer)
         self._prev_repeats = layer
         return f_n
@@ -507,9 +656,10 @@ class LayeredStrategy(Strategy):
         half_n = n // 2
         has_prev = prev_repeats is not None
 
-        # Local compact buffers for this chunk's repeat data
+        # Local compact buffers for this chunk's repeat data.
+        # Uses 8-byte offsets to match RepeatLayer and survive >4 GB data.
         size = end - start
-        local_offsets: "array[int]" = array("I", bytes(4 * (size + 1)))
+        local_offsets: "array[int]" = array("Q", bytes(8 * (size + 1)))
         local_data = bytearray()
 
         for val in range(start, end):
