@@ -2,10 +2,19 @@ __pycache__/
 *.pyc
 .venv/
 *.db
+*.db-*
 *.egg-info/
 dist/
-uv.lock
-# mypyc compiled extensions
+build/
+!legacy/build/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+# compiled native kernels (rebuilt automatically, cached per machine)
 *.so
 *.pyd
 *__mypyc.*
+# local stores
+/store/
+/stores/

@@ -1,502 +1,310 @@
-# Tandem Deduplication Explorer
+# dedupgraph — exact tandem-deduplication distances at scale
 
-A tool for computing the **binary duplication constant** `c₂ = lim f(n)/n`, where `f(s)` is the minimum number of tandem-deduplication steps to reduce a binary word to a square-free root.
+`dedupgraph` computes, stores and analyses the **tandem-deduplication graph** of binary words
+(and, more slowly, words over any alphabet). It is built around the quantities of
+Alon, Bruck, Farnoud & Jain, *Duplication distance to the root for binary sequences* (IEEE
+Trans. Inf. Theory 2017):
 
-Based on Alon, Bruck, Hassidim & Jain (2017): **"Duplication distance to the root for binary sequences"**.
+* `f(w)`: the minimum number of deduplications `x·u·u·y → x·u·y` that turn `w` into a
+  square-free word (its *root*); `f(n) = max_{|w|=n} f(w)`.
+* `f_m(w)` / `f(n, m)`: the minimum number of deduplications that bring `w` to length `≤ m`.
+  This drives the paper's upper bound `c₂ ≤ f(a, b)/(a − b)` on the binary duplication
+  constant `c₂ = lim f(n)/n` (paper: `f(32, 12) = 8 ⇒ c₂ ≤ 2/5`).
 
-**Known bounds:** `0.045 ≤ c₂ ≤ 2/5`
+The legacy package (pure Python + SQLite) lives in [legacy/](legacy/). It was cross-checked
+word for word against this implementation for n ≤ 30 (identical; see “Validation”).
 
 ---
 
-## The idea
+## Results so far (store `/media/jan/Expansion/dedup.db`)
 
-### What is tandem duplication?
+| n | 30 | 31 | 32 | **33** | **34** | **35** | **36** | **37** | **38** | **39** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| f(n) | 14 | 15 | 15 | **15** | **15** | **16** | **16** | **16** | **17** | **17** |
 
-Take any binary word and pick a contiguous block inside it. Copy that block and paste it right next to itself. That's a **tandem duplication**:
+n ≤ 32 reproduces Table I of the paper; n ≥ 33 is new (the run continues to n = 43, the
+largest length this machine can store; see [docs/SCALING.md](docs/SCALING.md)). `f(n, m)` is
+stored for all 3 ≤ m < n ≤ 34, and **f(34, 16) = 7 gives c₂ ≤ 7/18 ≈ 0.389** (paper: 2/5),
+independently re-verified with `dedupgraph audit`. See [RESULTS.md](RESULTS.md) for the
+findings and [docs/TECHNICAL.md](docs/TECHNICAL.md) for how everything is computed.
 
-```
-   0 1 0 → 0 1 0 1 0       (block "10" at position 1, duplicated)
-     ^^^     ^^^^^
-```
+**Figures and findings report.** `uv run dedupgraph figures <store> --out findings` renders
+eleven publication figures (SVG + PNG, light and dark) and a self-contained `report.html`
+with stat tiles, every figure, its finding as a caption, and a table view of the numbers
+behind each chart:
 
-The reverse operation — spotting two identical adjacent blocks and removing one — is **tandem deduplication**:
+| | |
+|---|---|
+| ![f(n)](docs/figures/growth-light.png) | ![bound grid](docs/figures/fnm-light.png) |
+| ![bound evolution](docs/figures/bounds-light.png) | ![distribution](docs/figures/distribution-light.png) |
 
-```
-   0 1 0 1 0 → 0 1 0       (the "10|10" at position 1 collapses to "10")
-     ^^^^^     ^^^
-```
+---
 
-A word is **square-free** if it contains no two identical adjacent blocks at all. Square-free words cannot be deduplicated further — they are the **roots** of the graph.
+## Quick start
 
-For the binary alphabet `{0, 1}`, there are exactly **6 roots** (Observation 1 in the paper):
-
-```
-  0    1    01    10    010    101
-```
-
-Every binary word can be reduced to one of these 6 roots by a sequence of deduplications.
-
-### The deduplication distance f(s)
-
-The **deduplication distance** `f(s)` of a word `s` is the minimum number of deduplication steps needed to reach any root.
-
-Example — the word `00110011`:
-
-```
-  00110011          (length 8)
-  → 0110011         (remove "0|0" at position 0, period 1)
-  → 011011          (remove "0|0" at position 3, period 1)
-  → 0110            (remove "11|11" ... wait, let's try differently)
+```bash
+uv sync                                         # Python 3.14 venv + numpy (+ dev tools)
+uv run dedupgraph init  /path/store             # binary, zstd shards of 2^28 words
+uv run dedupgraph compute /path/store --n 34    # exact f(n), n = 1..34 (resumable)
+uv run dedupgraph fnm   /path/store --n 34 --m 10..16   # f(n, m), all n <= 34
+uv run dedupgraph report /path/store --markdown report.md
+uv run dedupgraph word  /path/store 0010110100110010   # value, moves, optimal path
+uv run dedupgraph run configs/n34.toml          # the whole pipeline from a config file
+uv run dedupgraph compute /media/jan/Expansion/dedup.db --n 40 \
+    --memory-gb 6 --stage-dir ~/dedup_stage       # beyond RAM: gather mode + NVMe staging
+uv run dedupgraph gpu-info                      # OpenCL devices for --backend opencl
 ```
 
-Actual shortest path (found by BFS):
+The C kernel is compiled automatically on first use (`cc -O3 -march=native -fopenmp`) and
+cached in `~/.cache/dedupgraph` (key = source + compiler + flags + CPU model).
+Every command is **resumable**: Ctrl-C (or a crash) loses at most the shard in flight.
+
+| command | purpose |
+|---|---|
+| `init` | create a store (`--alphabet`, `--shard-log2`, `--codec zstd\|none`) |
+| `compute --n N [--m M] [--shards a:b]` | build layers up to N (only some shards of layer N for distributed runs) |
+| `fnm --n N --m 10..16` | `f(n, m)` passes |
+| `run config.toml` | configured pipeline + report |
+| `status`, `report`, `profile` | inspect: layers, tables/bounds/distributions, F by #runs or weight |
+| `figures --out DIR` | publication figures + self-contained HTML findings report |
+| `word W [--m M]` | one word: F, all move classes with child values, an optimal path |
+| `verify [--shallow]` | header/payload/stats CRCs, catalog consistency, self-check counters |
+| `audit --n N [--m M]` | independent re-derivation of a layer chain (scalar kernel + naive Python + certificates) |
+| `rebuild-catalog`, `merge DEST SRC`, `compact [--codec]` | maintenance, distribution, re-encoding |
+| `legacy-check STORE dedup_legacy.db` | compare with the legacy SQLite database |
+| `bench --n N`, `build-native` | benchmarking, kernel build |
+
+---
+
+## Architecture
 
 ```
-  00110011  →  0110011  →  010011  →  01011  →  0101  →  010
-  f(00110011) = 5
+            ┌──────────── engine.py ────────────┐
+CLI/TOML ──►│ plan shards · resident child layers│──► kernels.py ──► native/kernel.c (C/OpenMP)
+            │ memory budget · progress/ETA ·     │       │  v2 grouped SWAR path (default)
+            │ background writer · checkpoints    │       │  v1 scalar path (oracle)
+            └───────────────┬───────────────────┘       └► PythonKernel (any alphabet, oracle)
+                            ▼
+                 storage/ (shard files + SQLite catalog) ◄── graph.py / analysis.py (queries)
 ```
 
-The key quantity is `f(n) = max { f(s) : |s| = n }` — the worst-case distance over all binary words of length `n`. The **duplication constant** is the limit:
+### 1. Model: an implicit-edge graph with stored vertex values
 
+Vertices are words, edges are deduplications. Every deduplication shortens a word, so
+`F(w) = 1 + min F(child)` is a bottom-up dynamic programme over lengths (`F = 0` on roots,
+or on lengths `≤ m` for `f_m`). The store keeps **one value per vertex**, never the edges:
+recomputing the ~n/2 edges of a word from its bits costs nanoseconds, storing them costs
+orders of magnitude more space (the legacy database spent 125 GB of its 131 GB on
+precomputed repeat lists). All graph queries (`children`, `parents`, `shortest_path`, `root`)
+are answered on the fly by [graph.py](src/dedupgraph/graph.py).
+
+### 2. Canonical words — half the work, no canonicalisation cost
+
+A deduplication never changes the first or the last letter. Restricting to words that start
+with `0` (complement symmetry; letter permutations in general) therefore gives a set closed
+under deduplication: the index of a canonical word of length n is simply its value in
+`[0, 2^(n−1))`, and so is the index of each of its children. Half the words, zero overhead.
+
+### 3. Values in 4 bits
+
+A deduplication removes at most half of a word, so `F(w) ≥ ⌈log₂(n/3)⌉` (`⌈log₂(n/m)⌉` for
+`f_m`) — and this bound is *attained* in every binary layer. Storing `F − bound` in a nibble
+covers 16 values, enough up to n ≈ 48; if a layer ever overflows, the engine recomputes it
+with 8 bits automatically. Layer n occupies `2^(n−2)` bytes raw: **4 GiB for n = 34**
+instead of 16 GiB at one byte per word.
+
+### 4. The kernel ([native/kernel.c](src/dedupgraph/native/kernel.c))
+
+* **Bit-parallel squares.** For period p, `z = ¬(v ⊕ (v ≫ p))` marks equal letter pairs; runs
+  of p ones in z (log₂ p shift-ANDs) are exactly the squares — O(n log n) bit operations per
+  word instead of O(n²) comparisons.
+* **Move classes.** Inside a run of consecutive squares of the same period every deletion
+  yields the same child, so only the first square of each run is looked up. (By linearity of
+  expectation the mean number of classes is exactly `(n−2)/2 + 2^(−⌈n/2⌉)` — verified for all
+  n ≤ 34.)
+* **v2 grouped SWAR path.** The 16 words `H|0 … H|15` share every square starting at bit
+  ≥ 4; their 16 children are consecutive indices, i.e. one aligned 64-bit load of nibbles,
+  folded into 16 per-word minima with SIMD-within-a-register byte arithmetic. Only squares
+  starting in the low 4 bits are handled per word; for periods ≥ 4 those form a single
+  interval found with a 16-entry table. Statistics stay bit-identical to v1.
+* **Statistics in the same pass**, per shard: histograms per root class (`0ⁿ`, root `010`,
+  root `01`), the transition matrix `(F(w without last letter), F(w))` — how values evolve
+  from layer n−1 to n —, move-class and optimal-move histograms, the smallest extremal
+  witnesses, and a proof-backed self-check (`F(ua) ≤ F(u) + 1` must hold for every word;
+  any violation aborts the run).
+* OpenMP dynamic scheduling over 16 Ki-word blocks; deterministic output and statistics
+  regardless of thread count; cancellation flag and progress counter shared with Python.
+
+Throughput on the i7-14650HX (16 cores / 24 threads), words per second, n = 29–33:
+
+| kernel | 1 thread | 24 threads |
+|---|---|---|
+| v1 scalar | 13.6 M | 145–162 M |
+| **v2 grouped, exact statistics** | 33 M | **350–372 M** |
+| v2 grouped, `--no-fullscan` | 40 M | 454 M |
+
+For scale: the legacy README quotes ~30 min for all words up to n = 22 (8·10⁶ words); the
+whole store for n ≤ 34 (1.7·10¹⁰ canonical words, written to an external USB HDD) now takes
+about 3½ minutes with v1 and is I/O-bound with v2.
+
+### 5. Storage ([storage/](src/dedupgraph/storage/))
+
+* A **layer** `(n, m)` is split into **shards** = contiguous ranges of canonical indices
+  (= fixed-prefix blocks), 2²⁸ words each by default.
+* A shard is a **self-describing file**: 4 KiB header (alphabet, n, m, bit width, base,
+  shard range, codec, lengths, CRC32C of the decoded payload and of the stats, header CRC),
+  the payload, and the shard's statistics as JSON. Files are written atomically
+  (temp file → fsync → rename).
+* **Codec.** `zstd` (default, Python ≥ 3.14 stdlib): 8 MiB independent frames compressed and
+  decompressed in parallel (GIL released) — 3.4–4× smaller, which also makes writes ~4×
+  faster on the external HDD. `none` keeps payloads memory-mappable.
+* The **catalog** (`catalog.sqlite`) is an index, not the source of truth: `rebuild-catalog`
+  regenerates it from the shard headers; orphan files (crash between rename and catalog
+  insert) are adopted automatically.
+* **No size limits that matter**: payloads are plain files (no SQLite BLOB 1 GB cap, no WAL
+  growth), and n ≤ 62 is supported by the 64-bit word representation.
+
+Sizes (raw = nibbles; zstd ≈ raw/3.7):
+
+| n | words (canonical) | raw layer | zstd layer | RAM to compute layer n |
+|---|---|---|---|---|
+| 30 | 5.4·10⁸ | 256 MiB | ~70 MiB | 0.25 GiB children + target |
+| 34 | 8.6·10⁹ | 4 GiB | ~1.1 GiB | 4 GiB children (+4 GiB target if kept) |
+| 35 | 1.7·10¹⁰ | 8 GiB | 2.2 GiB | gather mode: ≈ 1.2 GiB |
+| 36 | 3.4·10¹⁰ | 16 GiB | 4.3 GiB | gather mode: ≈ 1.3 GiB |
+| 40 | 5.5·10¹¹ | 256 GiB | ≈ 69 GiB | gather mode: ≈ 2 GiB |
+
+Time and resource predictions for larger runs are in [docs/SCALING.md](docs/SCALING.md).
+
+### 6. Engine ([engine.py](src/dedupgraph/engine.py))
+
+For each missing shard: make the child layers `n−1 … n−⌊n/2⌋` (those `> m`) resident, run
+the kernel on all cores with the GIL released, hand the buffer to a background writer
+(compress, CRC, write, fsync, catalog insert) and immediately start the next shard. The
+target layer is kept in RAM when the memory budget (default 85 % of `MemAvailable`) allows,
+so it can serve as a child for n + 1; otherwise it is streamed through two rotating shard
+buffers. Ctrl-C cancels the in-flight shard; completed shards are durable.
+
+**Gather mode ([gather.py](src/dedupgraph/gather.py)) — layers far larger than RAM.** Every
+child of a word v deletes p letters at bit position j: c = ((v ≫ (j+p)) ≪ j) | (v mod 2ʲ).
+For the words of one shard, the children reached through a fixed move (p, j) therefore form
+one contiguous child interval: a *local window* near [lo/2ᵖ, hi/2ᵖ), or, for squares lying in
+the shard's fixed prefix, one shard-sized *far range*, needed only if that square is actually
+present (probability 2⁻ᵖ). The engine computes these intervals exactly, reads just those
+ranges (decoding only the overlapping zstd frames, with per-frame checksums), and hands the
+kernel a segment table indexed by (p, j). Every lookup is bounds-checked against its segment,
+so an under-sized range is a hard error, never a silent wrong value. A shard then needs
+E(n) ≈ 4.3 (n = 35) … 7.8 (n = 40) shard-sized ranges, so **memory is O(n · shard size),
+independent of n**, and the I/O per layer is a small multiple of the layer itself. The next
+shard's ranges are prefetched while the current one computes. `--mode auto` (default)
+switches to gather mode when the child layers don't fit the memory budget.
+
+**Tiered storage (`--stage-dir`).** The archive of record can live on a slow disk (here an
+external USB HDD at ≈ 130 MB/s) while child layers are staged on a fast tier (NVMe):
+readers prefer an identical fast-tier copy, new layers that will be needed as children are
+written through, and staged layers are evicted when over budget. On this machine that turned
+n = 37 from HDD-bound into CPU-bound (gather throughput 470 → 840 MB/s).
+### 7. Distribution
+
+A shard needs only its gathered child ranges, but those ranges are spread over the whole child
+layers (squares in the fixed prefix shift words across prefix blocks). The simple robust
+scheme is therefore: **replicate the child layers** (≈ 2 × layer n−1 compressed) and
+**partition the target layer by shards**:
+
+```bash
+# machine A                                   # machine B
+dedupgraph compute S --n 35 --shards 0:32     dedupgraph compute S --n 35 --shards 32:64
+# then, on A (B's store mounted or copied):
+dedupgraph merge S /mnt/B/S                   # verifies every CRC, finalizes the layer
 ```
-  c₂ = lim  f(n) / n
-       n→∞
+
+Storage can likewise be spread over several disks by layer or shard (files are
+self-describing; `rebuild-catalog` re-indexes them wherever they are).
+
+### 8. GPU — OpenCL backend ([opencl.py](src/dedupgraph/opencl.py), [kernel.cl](src/dedupgraph/native/kernel.cl))
+
+`--backend opencl` runs the grouped algorithm on any OpenCL device. One work-item handles 16
+words; children are read through the same (p, j) segment table, so resident *and* gather mode
+work on the GPU, and per-shard working sets (≈ 1 GiB) fit any card. Segments are packed into
+≤ 4 device buffers that respect the device's maximum allocation; resident child layers are
+uploaded once and reused across shards. Move histograms are reduced on the device. All other
+statistics come from the CPU code applied to the GPU's values, so results are identical by
+construction. The test suite checks the OpenCL kernel bit for bit against the native kernel
+on PoCL (a CPU OpenCL device installed by `uv sync`).
+
+Why OpenCL and not Triton/CUDA: on this machine CUDA *in any form* (Triton, CuPy, Numba,
+PyTorch) is blocked by the same thing, a missing NVIDIA kernel module (none built for kernel
+6.17, Secure Boot on). OpenCL is vendor-neutral: the same kernel runs on the NVIDIA card (the
+`nvidia.icd` of driver 580 is already installed), on Intel/AMD GPUs, and on CPUs. To enable the
+NVIDIA GPU (RTX 50-series needs the *open* kernel modules; Canonical-signed, so Secure Boot
+accepts them):
+
+```bash
+sudo apt install linux-modules-nvidia-580-open-generic-hwe-24.04 && sudo reboot
+nvidia-smi && uv run dedupgraph gpu-info          # the GPU should now be listed
+uv run dedupgraph compute /media/jan/Expansion/dedup.db --n 36 --backend opencl
 ```
 
-This limit exists by Fekete's Lemma (the function `g(n) = f(n) + 2` is subadditive).
+GPU throughput is not measured yet (see the estimates in [docs/SCALING.md](docs/SCALING.md)).
 
-### The deduplication graph
-
-We define a directed graph **G**:
-
-```
-  Vertices:  all binary words
-  Edges:     w → w'  if w' is obtained from w by a single deduplication
-```
-
-Every edge reduces word length by at least 1, so **G is a DAG** when restricted to any starting word. The roots (square-free words) are the sinks.
-
-`f(s)` is the shortest-path distance from `s` to the nearest root in this graph.
-
-### How we build the graph: bottom-up layering
-
-The crucial observation: **every deduplication produces a shorter word**. If `w` has length `n` and we deduplicate with period `p`, the result has length `n - p < n`.
-
-This means: to compute `f(w)` for a word of length `n`, we only need the distances of words of length `< n`. If we process lengths in order `1, 2, 3, ...`, then when we reach length `n`, everything we need is already computed.
-
-The formula is simple:
-
-```
-  f(w) = 0                                    if w is square-free
-  f(w) = 1 + min { f(c) : c ∈ dedup(w) }     otherwise
-```
-
-where `dedup(w)` is the set of all words obtainable by one deduplication of `w`.
-
-This is the **LayeredStrategy** — it processes every word of each length exactly once, with zero BFS queues, zero visited-sets, and zero redundant work.
-
-### Worked example: computing f(n) for n = 1..4
-
-**n = 1:** Words `0, 1`. Both are roots (square-free). `f(0) = 0`, `f(1) = 0`. `f(1) = 0`.
-
-**n = 2:** Words `00, 01, 10, 11`.
-- `01` and `10` are square-free → `f = 0`
-- `00` has repeat `0|0` at position 0 → deduplicate to `0` (length 1, `f = 0`) → `f(00) = 1`
-- `11` has repeat `1|1` → deduplicate to `1` → `f(11) = 1`
-- `f(2) = 1`
-
-**n = 3:** Words `000, 001, 010, 011, 100, 101, 110, 111`.
-- `010`, `101` are square-free → `f = 0`
-- `001`: repeat `0|0` at pos 0 → child `01` (f=0) → `f(001) = 1`
-- `000`: repeat `0|0` at pos 0 → child `00` (f=1); at pos 1 → child `00` (f=1) → `f(000) = 2`
-- Similarly `111`: `f = 2`
-- `f(3) = 2`
-
-**n = 4:** 16 words. The hardest is `0000` or `1111`:
-- `0000`: deduplicates to `000` (f=2) or `00` (f=1) → `f(0000) = 1 + min(2, 1) = 2`
-- (Can remove period-1 `0|0` → `000`, or period-2 `00|00` → `00`)
-- But `0011`: dedup `0|0` → `011` (f=1); dedup `1|1` → `001` (f=1) → `f(0011) = 2`
-- `f(4) = 2`
-
-### How we store the distances: flat bytearrays
-
-A binary word of length `n` is uniquely identified by an integer `val` in `[0, 2ⁿ)`:
-
-```
-  "01001" → val = 0b01001 = 9,  length = 5
-```
-
-For each length `n`, we allocate a **bytearray of size 2ⁿ**. The distance of word `val` is stored at `array[val]` — a single byte. Value `255` means "not yet computed".
-
-```
-  array_for_n5 = bytearray(32)     # 32 bytes for all 5-bit words
-  array_for_n5[9] = 2              # f("01001") = 2
-  array_for_n5[0b10110] = 1        # f("10110") = 1
-```
-
-This means:
-- **Lookup is O(1)** — a single array index, no hashing, no collision handling
-- **Memory is minimal** — one byte per word, contiguous in memory
-- **Cache-friendly** — sequential access pattern when iterating over all words
-
-Memory usage:
-
-| Length n | Words | Memory |
-|----------|-------|--------|
-| 16 | 65,536 | 64 KB |
-| 18 | 262,144 | 256 KB |
-| 20 | 1,048,576 | 1 MB |
-| 22 | 4,194,304 | 4 MB |
-| 25 | 33,554,432 | 32 MB |
-
-### Why it's optimal
-
-The LayeredStrategy inner loop does this for each word `val` of length `n`:
+### 9. Analysis ([analysis.py](src/dedupgraph/analysis.py), [graph.py](src/dedupgraph/graph.py))
 
 ```python
-for p in range(1, n // 2 + 1):        # each possible period
-    mask = (1 << p) - 1
-    for i in range(n - 2 * p + 1):     # each starting position
-        left  = (val >> (n-i-p))   & mask
-        right = (val >> (n-i-2*p)) & mask
-        if left == right:              # tandem repeat found
-            # compute child val by removing bits
-            child_val = (top << bot_len) | bot
-            child_dist = child_array[child_val]   # O(1) flat read
-            min_child = min(min_child, child_dist)
+from dedupgraph.storage import Store
+from dedupgraph.graph import Graph
+from dedupgraph import analysis
 
-target_array[val] = min_child + 1
+s = Store.open("/media/jan/Expansion/dedup.db")
+analysis.f_table(s)                     # {n: f(n)}
+analysis.fnm_table(s)                   # {m: {n: f(n, m)}}
+analysis.upper_bounds(s)[0]             # best bound on c2 derivable from the store
+analysis.distribution(34, s.stats(34))  # mean/std/quantiles of f over all words of length 34
+analysis.transitions(s.stats(34))       # P(f(w) - f(w minus last letter) = d)
+analysis.profile(s, 30, "runs")         # mean/max f by number of runs (streams the layer)
+g = Graph(s); g.shortest_path("0010110100110010")
+v = s.view(34); v.find(15, limit=10)    # canonical indices of extremal words
+for start, values in v.chunks(): ...    # stream any layer through numpy for custom statistics
 ```
-
-No `BinaryWord` objects are created. No dictionaries, no sets, no BFS queues. Just integer arithmetic and flat array reads. Every word is visited exactly once. Every child lookup is a single `bytearray[index]` operation.
-
-The total work is `O(Σ 2ⁿ · n²)` — scanning all tandem repeat positions for all words. This is **information-theoretically necessary**: you must look at every word and every possible repeat to compute exact distances. No algorithm can do less.
-
-### Extending the graph across runs
-
-The database is a SQLite file. When you run the tool:
-
-1. **Load**: flat bytearrays are read from SQLite BLOBs back into memory
-2. **Skip**: any length already marked "fully explored" is skipped entirely
-3. **Compute**: new lengths are processed bottom-up
-4. **Save**: updated bytearrays are written back to SQLite
-
-This means you can run `python run.py` once with `max_n = 16`, stop, then edit `config.toml` to `max_n = 20` and run again — it will process only `n = 17, 18, 19, 20`, reusing all the stored data from the first run.
-
-The database file is portable: copy it to another machine and continue the exploration there.
-
-### Computing `f(n, m)` — the upper-bound quantity
-
-Beyond `f(n)` (minimum steps to reach a **square-free** root), the paper uses a generalization:
-
-```
-  f(n, m) = max over all binary words s of length n of
-            the minimum number of deduplication steps
-            needed to reduce s to some word of length ≤ m.
-```
-
-This quantity drives **Claim 9**, the paper's upper bound:
-
-```
-  c₂ ≤ f(n, m) / (n - m)     for any n > m.
-```
-
-The tightest known bound comes from `f(32, 12) = 8`, which gives `c₂ ≤ 8/20 = 2/5`. To reproduce (or tighten) this numerically, we need an exact algorithm for `f(n, m)`.
-
-#### The idea
-
-`f(n, m)` is a shortest-path quantity in the same deduplication DAG, but with a different target: instead of "reach a sink", the target is "reach any vertex with length ≤ m". So we can reuse the same bottom-up layered trick that computes `f(n)`, with one small change:
-
-- In the `f(n)` computation, a word is "done" (distance 0) iff it is square-free.
-- In the `f(n, m)` computation, a word is "done" iff its length is ≤ m.
-
-Let `f_m(w)` denote the minimum deduplication steps to reduce `w` to some word of length ≤ m. Then:
-
-```
-  f_m(w) = 0                                   if |w| ≤ m
-  f_m(w) = ∞                                   if |w| > m and w is square-free
-  f_m(w) = 1 + min { f_m(c) : c ∈ dedup(w) }  otherwise
-```
-
-And finally `f(n, m) = max { f_m(s) : |s| = n }`.
-
-Square-free words of length > m are *unreachable* from the target — no deduplication can be applied to them. Following the paper's convention we treat `f_m = ∞`; in code we cap at the sentinel `255`. For the binary alphabet this corner case only matters when `m ≤ 2`, since square-free binary words have length ≤ 3.
-
-#### The algorithm (words)
-
-Input: `n, m` with `n > m ≥ 0`.
-Assumption: the layered distance data (used elsewhere for `f(n)`) is fully explored up to at least length `n`. This isn't strictly required by the algorithm — it only uses the structural "dedup → shorter word" property — but we currently only run `f(n, m)` from already-explored inputs.
-
-1. **Allocate** flat bytearrays `fm[ℓ]` of size `2^ℓ` for each `ℓ = m+1, m+2, …, n`. Each byte will hold `f_m(w)` for the word `val = w` of length `ℓ`.
-
-2. **Bottom up, for `ℓ = m+1, m+2, …, n`:**
-   for every `val ∈ [0, 2^ℓ)`:
-   - Scan every tandem repeat `(i, p)` in the word (all `(p, i)` with `1 ≤ p ≤ ℓ/2`, `0 ≤ i ≤ ℓ − 2p`, and `val[i:i+p] == val[i+p:i+2p]`).
-   - For each repeat, the deduplicated child has length `ℓ − p`:
-     - If `ℓ − p ≤ m`, the child is already short enough → child cost is `0`.
-     - Otherwise look up `fm[ℓ − p][child_val]` — this is already computed because we process lengths in increasing order.
-   - Let `min_child` be the minimum child cost over all repeats.
-   - If no repeat exists (square-free word), set `fm[ℓ][val] = 255` (infinity sentinel).
-   - Otherwise set `fm[ℓ][val] = min_child + 1`.
-
-3. **Result:** `f(n, m) = max { fm[n][val] : val ∈ [0, 2^n), fm[n][val] ≠ 255 }`.
-
-The inner repeat scan is the exact same inline bit-scan used by `LayeredStrategy._process_range` — two nested loops over `(p, i)`, pure integer arithmetic, no `BinaryWord` objects, direct `bytearray[val]` lookups. This is implemented in `Analysis._compute_f_n_m_flat` in [tandem/analysis.py](tandem/analysis.py).
-
-#### Worked example
-
-`f(4, 2)` = worst-case deduplication steps to reduce any length-4 binary word down to length ≤ 2.
-
-- For `ℓ = 3` (we need it because dedup of period 1 reduces length-4 to length-3):
-  - `000`: repeat `(0,1)` → child `00` (length 2 ≤ m) → cost `0+1 = 1`
-  - `001`: repeat `(0,1)` → child `01` (len 2) → `1`
-  - `010`, `101`: square-free, `fm[3] = 255`
-  - `011`, `110`, `111`, `100`: all reduce to length 2 in one step → `1`
-- For `ℓ = 4`:
-  - `0000`: repeats → children `000` (`fm=1`), `00` (len 2, cost 0). Minimum child cost = 0. `fm[4][0000] = 1`.
-  - `0101`: repeat `(0,2)` → child `01` (len 2, cost 0). `fm[4] = 1`.
-  - `0110`: repeat `(1,1)` → child `010` (`fm=255`, square-free length 3 > 2). No other repeats. `fm[4][0110] = 255 + 1`… but since 255 is the only option, we treat this as unreachable. In practice the `worst` computation in step 3 skips sentinels, so `0110` doesn't contribute to the max.
-  - Every other length-4 word reduces to length ≤ 2 in 1 step.
-- `f(4, 2) = 1` → `c₂ ≤ 1 / (4 − 2) = 1/2`. A much weaker bound than `f(32, 12)` gives, but illustrative.
-
-#### Complexity
-
-Let `T = 2^{m+1} + 2^{m+2} + … + 2^n ≤ 2^{n+1}`.
-
-- **Time:** `O(∑_{ℓ=m+1}^{n} 2^ℓ · ℓ^2)` — each of `2^ℓ` words does an `O(ℓ^2)` scan of `(p, i)` repeat positions. Dominated by the top layer: `O(2^n · n^2)`.
-- **Memory:** `O(T)` bytes for the `fm` arrays — dominated by `2^n` bytes for the final layer. This is *in addition to* the existing stored `f(n)` flat arrays, so peak memory roughly doubles while `f(n, m)` is running.
-- **Per-child lookup:** `O(1)` flat-array read — no hashing, no BFS queues.
-
-For comparison, the naive BFS in `DeduplicationGraph.compute_f_n_m` does a fresh BFS from every one of `2^n` words, re-visiting the same intermediate words over and over; in practice it is multiple orders of magnitude slower. The layered DP above visits every word exactly once per length.
-
-**Practical numbers** (single thread, no parallelism in the `f_m` phase since the inner loop is CPU-bound Python):
-
-| `(n, m)` | `2^n` words in top layer | Approx. time |
-|----------|--------------------------|--------------|
-| `(16, 8)` | 65 536 | < 1 s |
-| `(20, 10)` | 1 048 576 | ~20 s |
-| `(24, 12)` | 16 777 216 | several minutes |
-
-Reaching `f(32, 12)` exactly this way is out of reach in Python — the paper computes it with a specialized C routine — but partial results for `(n, m)` with `n ≤ 24` already give strong empirical upper bounds on `c₂`.
-
-### Alternative strategies
-
-The bottom-up layered approach is optimal for exhaustive computation. But sometimes you want something different:
-
-**RootExpansionStrategy** — BFS from roots *outward* via tandem duplication. Useful when you want to discover all words at each distance from a root, or explore up to a maximum distance rather than a maximum length.
-
-**SamplingStrategy** — for large `n` (say, `n = 30`), enumerating all `2³⁰ ≈ 10⁹` words is infeasible. Instead, sample random words and compute `f(s)` for each via BFS. The maximum observed `f(s)/n` is a lower bound on `c₂`. The BFS benefits from cached distances of shorter words computed in earlier phases.
-
-**AdaptiveStrategy** — runs Layered for small `n` (exact), then Sampling for large `n` (estimated). Hands-off, good default.
 
 ---
 
-## Setup
+## Validation and quality
 
-Requires **Python 3.14+** and [uv](https://docs.astral.sh/uv/).
+* **Independent oracles.** BFS over deduplications (no DP) and a pure-Python DP kernel (any
+  alphabet) are compared with the native kernels on all words of small lengths — values *and*
+  every statistic. v2 is compared with v1 bit for bit (aligned and unaligned shard ranges,
+  f and f_m, with and without full scans).
+* **Paper.** f(n) for n ≤ 32 equals Table I of Alon et al.
+* **Legacy database.** All 1.07·10⁹ canonical values for n ≤ 30 in the legacy `dedup_legacy.db` (formerly `dedup.db`) are identical
+  to this store (`dedupgraph legacy-check`). Note: the legacy `metadata.f_table` cache is
+  wrong for n = 2, 3, 20, 21, 22 (e.g. it says f(2) = 4); its per-word arrays are correct.
+* **Storage.** Corruption anywhere (header, chunk table, frame, payload, stats) is detected;
+  resume after interruption, orphan adoption, catalog rebuild, distributed merge, 4→8-bit
+  overflow escalation, streaming mode and both codecs are tested end to end.
+* **Sanitizers.** The kernel runs clean under UBSan and ASan (`make sanitize`).
+* **Tooling.** `make check` = ruff (lint + format) + mypy `--strict` + pytest (Hypothesis
+  property tests included). The C code compiles with `-Wall -Wextra -Werror`.
 
 ```bash
-cd Project/
-
-# Create venv and install (fetches Python 3.14 if needed)
-uv sync
-
-# Verify types (optional)
-uv tool install ty
-ty check tandem/ main.py run.py
+make check        # lint, types, all tests
+make test-fast    # skip sanitizer builds
+make sanitize     # UBSan + ASan kernel builds
 ```
 
-No external dependencies. Standard library only.
-
----
-
-## How to run
-
-### 1. Config-driven runner (recommended)
-
-Edit `config.toml` to your needs, then:
-
-```bash
-uv run python run.py                  # uses ./config.toml
-uv run python run.py my_config.toml   # custom config
-```
-
-The runner executes phases in order, skips already-computed data, auto-saves periodically, and saves on exit (including on Ctrl+C).
-
-### 2. CLI subcommands
-
-```bash
-# Analyze a single word
-uv run python main.py word 00110011
-
-# Optimal layered exploration up to n=20
-uv run python main.py --threads 8 layered 20
-
-# Estimate c₂ from exact data
-uv run python main.py --threads 8 constant --max-n 18
-
-# Random sampling for large n
-uv run python main.py sample 24 26 28 30 --sample-size 5000
-
-# Full analysis report
-uv run python main.py report --max-n 16
-
-# Interactive REPL
-uv run python main.py interactive
-```
-
-All subcommands:
-
-| Command | Description |
-|---------|-------------|
-| `word <bits>` | Analyze one word: repeats, distance, shortest path to root |
-| `explore <n>` | Explore all words of length n |
-| `explore-range <a> <b>` | Explore lengths a through b |
-| `f-table <max_n>` | Print f(n) table |
-| `layered <max_n>` | LayeredStrategy (optimal, zero redundancy) |
-| `roots-expand <len>` | BFS from roots via duplication |
-| `sample <n1> <n2> ...` | Random sampling for large n |
-| `adaptive <max_n>` | Auto: exact small n + sample large n |
-| `constant --max-n N` | Estimate c₂ |
-| `upper-bound <n> <m>` | Compute f(n,m) upper bound |
-| `lower-bounds` | Counting lower bounds (Theorem 6) |
-| `de-bruijn <n>` | De Bruijn sequence analysis |
-| `from-roots <len>` | BFS from roots |
-| `report --max-n N` | Full analysis report |
-| `stats` | Database statistics |
-| `interactive` | REPL |
-
-Common flags: `--db PATH` (default: `dedup.db`), `--threads N`, `--no-save`.
-
----
-
-## Configuration reference
-
-```toml
-[general]
-db = "dedup.db"         # SQLite file (created if missing)
-threads = 0             # 0 = auto-detect CPU count
-save_on_exit = true
-autosave_interval = 120 # seconds; 0 = disabled
-
-[layered]
-enabled = true
-max_n = 18              # exact f(n) for n=1..18
-
-[sampling]
-enabled = true
-lengths = [20, 22, 24, 26, 28, 30]
-sample_size = 2000
-seed = 42               # for reproducibility
-
-[root_expansion]
-enabled = false
-max_length = 18
-max_distance = 10
-
-[upper_bounds]
-enabled = true
-pairs = [[8,4], [10,5], [12,6], [14,7], [16,8]]
-
-[constant]
-enabled = true
-
-[output]
-print_f_table = true
-print_histograms = false
-print_bounds = true
-json_file = ""          # set to "results.json" to export
-```
-
-**Time estimates** (LayeredStrategy, single thread):
-
-| max_n | Words | Time |
-|-------|-------|------|
-| 16 | 131K | ~1 s |
-| 18 | 524K | ~10 s |
-| 20 | 2M | ~2 min |
-| 22 | 8M | ~30 min |
-
-Multi-threading scales well (`threads = 8` or more).
-
----
-
-## Querying the database
-
-```python
-from tandem.storage import DeduplicationStorage
-from tandem.binary import BinaryWord
-
-store = DeduplicationStorage("dedup.db")
-
-# O(1) distance lookup
-store.get_distance(0b01001010, 8)        # → 2 (or -1 if unexplored)
-
-# All words of length 12 at distance exactly 3
-vals = store.words_at_distance(dist=3, n=12)
-print(f"{len(vals)} words")
-for v in vals[:5]:
-    print(f"  {BinaryWord(v, 12)}")
-
-# Distance distribution for a length
-hist = store.distance_histogram(14)      # → {0: 6, 1: 502, 2: 9348, ...}
-
-# The f(n) table from stored data
-f_table = store.f_table()                # → {1: 0, 2: 1, 3: 2, 4: 2, ...}
-
-store.save()
-```
-
----
-
-## Key theorems implemented
-
-| Result | Method | Module |
-|--------|--------|--------|
-| **Theorem 1**: `0.045 ≤ c₂ ≤ 2/5` | `theorem1_bounds()` | `analysis.py` |
-| **Claim 9**: `c₂ ≤ f(n,m)/(n-m)` | `upper_bound_via_f_n_m()` | `analysis.py` |
-| **Claim 10**: `g(n) = f(n)+2` subadditive | `subadditivity_check()` | `analysis.py` |
-| **Theorem 6**: counting lower bound | `lower_bound_counting()` | `analysis.py` |
-| **Lemma 2**: `f(s) ≥ N_k(s)/(k-1)` | `kmer_lower_bound()` | `binary.py` |
-| **Corollary 3**: De Bruijn bound | `de_bruijn_analysis()` | `analysis.py` |
-| **Definition 7**: normal deduplication | `normal_deduplication()` | `graph.py` |
-| **Observation 1**: 6 binary roots | `BINARY_ROOTS` | `binary.py` |
-| **Constant estimation** | `estimate_constant()` | `analysis.py` |
-
----
-
-## Project structure
+## Layout
 
 ```
-run.py              TOML-driven runner (main entry point)
-config.toml         Default configuration
-main.py             CLI with subcommands
-pyproject.toml      uv project config + ty type-checker settings
-.python-version     Pins Python 3.14
-
-tandem/
-  __init__.py       Package exports
-  binary.py         BinaryWord — integer-packed, bit-level ops
-  words.py          Word — general alphabet (tuples, for k ≥ 3)
-  storage.py        DeduplicationStorage — flat bytearray + SQLite
-  graph.py          DeduplicationGraph — BFS, f(n,m), normal dedup
-  strategy.py       Strategy (ABC) + Layered / RootExpansion / Sampling / Adaptive
-  explorer.py       ParallelExplorer (legacy, prefer Strategy)
-  analysis.py       Constant estimation, theorem verification
+src/dedupgraph/
+  native/kernel.c      C/OpenMP kernels (v1 scalar, v2 grouped SWAR), CRC32C, scans
+  native/__init__.py   build cache + ctypes ABI (struct sizes checked at load)
+  kernels.py           Kernel protocol: NativeBinaryKernel, PythonKernel
+  engine.py            layer orchestration, memory budget, writer thread, checkpoints
+  storage/format.py    shard file format (v2; v1 readable), codecs
+  storage/store.py     catalog, plans, loading, views, verify/rebuild/merge/compact
+  graph.py             implicit-edge graph queries
+  analysis.py          tables, bounds, distributions, profiles, reports
+  words.py codec.py stats.py config.py cli.py legacy.py
+tests/                 unit, property, end-to-end and sanitizer tests
+configs/               pipeline configurations (n34.toml reproduces the reported run)
+legacy/                the previous implementation (unchanged)
 ```
-
----
-
-## Type checking
-
-```bash
-uv tool install ty
-ty check tandem/ main.py run.py
-```
-
----
-
-## References
-
-- Alon, Bruck, Hassidim, Jain. *Duplication distance to the root for binary sequences.* IEEE Trans. Inf. Theory, 2017.
-- Jain, Manurangsi, Bruck. *Duplication-correcting codes for data storage in the DNA of living organisms.* IEEE Trans. Inf. Theory, 2017.

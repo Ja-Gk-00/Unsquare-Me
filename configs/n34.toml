@@ -1,0 +1,23 @@
+# Reproduces the n = 34 run: exact f(n) for n <= 34 and f(n, m) for 3 <= m < n <= 34.
+#   uv run dedupgraph run configs/n34.toml
+# Everything is resumable: re-running skips complete layers and completed shards.
+
+[store]
+path = "/media/jan/Expansion/dedup.db"
+alphabet = 2
+shard_log2 = 28          # 2^28 canonical words (128 MiB raw) per shard file
+
+[compute]
+threads = 0              # 0 = all hardware threads
+memory_gb = 0            # 0 = 85% of MemAvailable
+fullscan = true          # exact move / optimal-move statistics (~20% slower)
+
+[pipeline]
+n_max = 34
+fnm_n_max = 34
+fnm_m = [13, 12, 14, 11, 15, 10, 16, 9, 17, 8, 18, 7, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+         28, 29, 30, 31, 32, 33, 6, 5, 4, 3]
+
+[report]
+markdown = "/media/jan/Expansion/dedup.db/report.md"
+json = "/media/jan/Expansion/dedup.db/report.json"

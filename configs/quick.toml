@@ -1,0 +1,11 @@
+# Small local smoke run (seconds).
+[store]
+path = "../store"
+shard_log2 = 24
+
+[pipeline]
+n_max = 26
+fnm_m = [10, 12]
+
+[report]
+markdown = "../store/report.md"
